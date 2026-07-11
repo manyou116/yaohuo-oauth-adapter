@@ -1,5 +1,6 @@
 services:
   yaohuo-oauth-adapter:
+    image: ghcr.io/manyou116/yaohuo-oauth-adapter:edge
     build: .
     restart: unless-stopped
     env_file: .env

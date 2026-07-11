@@ -41,9 +41,21 @@ runtime dependency is the Yaohuo token endpoint.
 cp .env.example .env
 openssl rand -hex 32
 openssl rand -base64 32
-docker compose -f compose.example.yml up -d --build
+docker compose up -d --build
 curl http://127.0.0.1:18081/health/ready
 ```
+
+The Compose service has both `image` and `build` configured. Local development
+uses `docker compose up -d --build`; a server can use the published image with:
+
+```bash
+docker compose pull
+docker compose up -d --no-build
+```
+
+Pushes to `main` publish `edge` and `sha-*` images to
+`ghcr.io/manyou116/yaohuo-oauth-adapter`. Version tags such as `v1.0.0` publish
+stable semantic-version tags and `latest`. See [docs/RELEASING.md](docs/RELEASING.md).
 
 Use the first generated value for `ADAPTER_CLIENT_SECRET` and the second for the
 `v1:` entry in `TOKEN_ENCRYPTION_KEYS`.
