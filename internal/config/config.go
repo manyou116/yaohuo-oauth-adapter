@@ -31,6 +31,8 @@ type Config struct {
 	UpstreamTimeout     time.Duration
 	UpstreamMaxAttempts int
 	TokenTTL            time.Duration
+	BrokerStateTTL      time.Duration
+	BrokerCodeTTL       time.Duration
 	TokenIssuer         string
 	TokenAudience       string
 	TokenKeys           map[string][]byte
@@ -66,6 +68,12 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.TokenTTL, err = parseDuration("TOKEN_TTL", 5*time.Minute); err != nil {
+		return Config{}, err
+	}
+	if cfg.BrokerStateTTL, err = parseDuration("BROKER_STATE_TTL", 5*time.Minute); err != nil {
+		return Config{}, err
+	}
+	if cfg.BrokerCodeTTL, err = parseDuration("BROKER_CODE_TTL", 2*time.Minute); err != nil {
 		return Config{}, err
 	}
 	if cfg.ShutdownTimeout, err = parseDuration("SHUTDOWN_TIMEOUT", 10*time.Second); err != nil {
@@ -127,6 +135,12 @@ func (c Config) Validate() error {
 	if c.TokenTTL < time.Minute || c.TokenTTL > 15*time.Minute {
 		return errors.New("TOKEN_TTL must be between 1m and 15m")
 	}
+	if c.BrokerStateTTL < time.Minute || c.BrokerStateTTL > 15*time.Minute {
+		return errors.New("BROKER_STATE_TTL must be between 1m and 15m")
+	}
+	if c.BrokerCodeTTL < 30*time.Second || c.BrokerCodeTTL > 5*time.Minute {
+		return errors.New("BROKER_CODE_TTL must be between 30s and 5m")
+	}
 	if c.ShutdownTimeout < time.Second || c.ShutdownTimeout > time.Minute {
 		return errors.New("SHUTDOWN_TIMEOUT must be between 1s and 1m")
 	}
@@ -136,6 +150,10 @@ func (c Config) Validate() error {
 		return errors.New("LOG_LEVEL must be debug, info, warn, or error")
 	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 func (c Config) AllowsRedirectURI(raw string) bool {
@@ -166,7 +184,7 @@ func parseRedirectURIs(raw string) (map[string]struct{}, error) {
 		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || strings.Contains(parsed.Host, "*") || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return nil, fmt.Errorf("invalid callback URL in ALLOWED_REDIRECT_URIS: %q", item)
 		}
-		if parsed.Scheme == "http" && parsed.Hostname() != "localhost" && parsed.Hostname() != "127.0.0.1" && parsed.Hostname() != "::1" {
+		if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
 			return nil, fmt.Errorf("HTTP callback URL is only allowed for loopback hosts: %q", item)
 		}
 		result[item] = struct{}{}

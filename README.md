@@ -1,19 +1,24 @@
 # Yaohuo OAuth Adapter
 
-A small, stateless OAuth facade that lets old and new new-api deployments use
+A small, stateless OAuth broker that lets old and new new-api deployments use
 Yaohuo through the built-in custom OAuth provider. It does not modify new-api,
 does not access its database at runtime, and does not implement registration or
 binding rewards.
 
 ## What it does
 
-1. `/oauth/authorize` validates the adapter client and exact callback URL, then
-   redirects the browser to Yaohuo with the real upstream client ID.
-2. `/oauth/token` validates the adapter client, exchanges the authorization code
-   with Yaohuo, and extracts `user_info` from Yaohuo's token response.
-3. The upstream access token is discarded. The adapter returns a five-minute
+1. `/oauth/authorize` validates the adapter client and exact new-api callback,
+   encrypts that callback with the original state, and redirects to Yaohuo using
+   the same callback URI already authorized by Yaohuo.
+2. The callback domain's reverse proxy intercepts Yaohuo's response and sends it
+   to `/oauth/relay/callback`. The adapter wraps Yaohuo's code in a short-lived,
+   purpose-separated AES-256-GCM broker code and returns it to the same domain.
+3. `/oauth/token` validates the adapter client and both callback URLs, unwraps
+   the broker code, and exchanges Yaohuo's code using the original callback
+   used during authorization.
+4. The upstream access token is discarded. The adapter returns a five-minute
    AES-256-GCM token containing only the normalized profile.
-4. `/oauth/userinfo` decrypts that short-lived token and returns standard OAuth
+5. `/oauth/userinfo` decrypts that short-lived token and returns standard OAuth
    claims for new-api.
 
 The adapter is stateless and can run multiple replicas without Redis. Its only
@@ -24,7 +29,8 @@ runtime dependency is the Yaohuo token endpoint.
 | Endpoint | Exposure | Purpose |
 | --- | --- | --- |
 | `GET /oauth/authorize` | Public | Browser authorization redirect |
-| `POST /oauth/token` | Private where possible | Server-side code exchange |
+| `GET /oauth/relay/callback` | Reverse proxy only | Intercepted Yaohuo callback relay |
+| `POST /oauth/token` | Private where possible | Server-side broker code exchange |
 | `GET /oauth/userinfo` | Private where possible | Server-side profile lookup |
 | `GET /health/live` | Internal | Liveness check |
 | `GET /health/ready` | Internal | Readiness and config fingerprint |
@@ -90,6 +96,24 @@ https://your-new-api.example.com/oauth/yaohuo
 ```
 
 The exact URL must also be present in `ALLOWED_REDIRECT_URIS`.
+
+Each callback domain must intercept its already-authorized `/oauth/yaohuo`
+callback before it reaches new-api. Requests returned by the adapter contain
+`adapter_relay=1` and must bypass interception. Example Caddy shape:
+
+```caddy
+@yaohuoDelivered {
+    path /oauth/yaohuo
+    query adapter_relay=1
+}
+handle @yaohuoDelivered {
+    reverse_proxy new-api-frontend:5173
+}
+handle /oauth/yaohuo {
+    rewrite * /oauth/relay/callback
+    reverse_proxy yaohuo-oauth-adapter:8080
+}
+```
 
 ## Migrate existing bindings
 

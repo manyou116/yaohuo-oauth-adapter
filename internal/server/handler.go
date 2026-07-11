@@ -12,12 +12,15 @@ import (
 	"strings"
 	"time"
 
+	"yaohuo-oauth-adapter/internal/broker"
 	"yaohuo-oauth-adapter/internal/config"
 	adaptertoken "yaohuo-oauth-adapter/internal/token"
 	"yaohuo-oauth-adapter/internal/yaohuo"
 )
 
 const maxFormBytes = 64 << 10
+
+const relayCallbackPath = "/oauth/relay/callback"
 
 type tokenExchanger interface {
 	Exchange(ctx context.Context, code string, redirectURI string) (yaohuo.Profile, error)
@@ -28,23 +31,32 @@ type tokenSealer interface {
 	Unseal(raw string) (adaptertoken.Claims, error)
 }
 
+type brokerSealer interface {
+	SealState(clientID string, redirectURI string, state string) (string, error)
+	UnsealState(raw string) (broker.State, error)
+	SealCode(clientID string, redirectURI string, upstreamCode string) (string, error)
+	UnsealCode(raw string) (broker.Code, error)
+}
+
 type Handler struct {
 	config    config.Config
 	exchanger tokenExchanger
 	sealer    tokenSealer
+	broker    brokerSealer
 	logger    *slog.Logger
 	mux       *http.ServeMux
 }
 
-func NewHandler(cfg config.Config, exchanger tokenExchanger, sealer tokenSealer, logger *slog.Logger) (*Handler, error) {
-	if exchanger == nil || sealer == nil {
-		return nil, errors.New("token exchanger and sealer are required")
+func NewHandler(cfg config.Config, exchanger tokenExchanger, sealer tokenSealer, brokerSealer brokerSealer, logger *slog.Logger) (*Handler, error) {
+	if exchanger == nil || sealer == nil || brokerSealer == nil {
+		return nil, errors.New("token exchanger, access token sealer, and broker sealer are required")
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	h := &Handler{config: cfg, exchanger: exchanger, sealer: sealer, logger: logger, mux: http.NewServeMux()}
+	h := &Handler{config: cfg, exchanger: exchanger, sealer: sealer, broker: brokerSealer, logger: logger, mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /oauth/authorize", h.authorize)
+	h.mux.HandleFunc("GET "+relayCallbackPath, h.callback)
 	h.mux.HandleFunc("POST /oauth/token", h.token)
 	h.mux.HandleFunc("GET /oauth/userinfo", h.userInfo)
 	h.mux.HandleFunc("GET /health/live", h.live)
@@ -93,12 +105,54 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request) {
 	values := upstream.Query()
 	values.Set("response_type", "code")
 	values.Set("client_id", h.config.YaohuoClientID)
+	relayState, err := h.broker.SealState(h.config.AdapterClientID, redirectURI, state)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "could not initialize authorization")
+		return
+	}
 	values.Set("redirect_uri", redirectURI)
 	values.Set("scope", scope)
-	values.Set("state", state)
+	values.Set("state", relayState)
 	upstream.RawQuery = values.Encode()
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, upstream.String(), http.StatusFound)
+}
+
+func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
+	relayState, err := h.broker.UnsealState(strings.TrimSpace(r.URL.Query().Get("state")))
+	if err != nil || !constantTimeEqual(relayState.ClientID, h.config.AdapterClientID) || !h.config.AllowsRedirectURI(relayState.RedirectURI) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "authorization state is invalid or expired")
+		return
+	}
+	target, err := url.Parse(relayState.RedirectURI)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "callback service is unavailable")
+		return
+	}
+	values := target.Query()
+	values.Set("state", relayState.State)
+	values.Set("adapter_relay", "1")
+	if upstreamError := strings.TrimSpace(r.URL.Query().Get("error")); upstreamError != "" {
+		values.Set("error", upstreamError)
+		if description := strings.TrimSpace(r.URL.Query().Get("error_description")); description != "" {
+			values.Set("error_description", description)
+		}
+	} else {
+		upstreamCode := strings.TrimSpace(r.URL.Query().Get("code"))
+		if upstreamCode == "" {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "authorization code is required")
+			return
+		}
+		code, err := h.broker.SealCode(relayState.ClientID, relayState.RedirectURI, upstreamCode)
+		if err != nil {
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "could not complete authorization")
+			return
+		}
+		values.Set("code", code)
+	}
+	target.RawQuery = values.Encode()
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, target.String(), http.StatusFound)
 }
 
 func (h *Handler) token(w http.ResponseWriter, r *http.Request) {
@@ -122,12 +176,17 @@ func (h *Handler) token(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "redirect_uri does not match")
 		return
 	}
-	code := strings.TrimSpace(r.Form.Get("code"))
-	if code == "" {
+	sealedCode := strings.TrimSpace(r.Form.Get("code"))
+	if sealedCode == "" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code is required")
 		return
 	}
-	profile, err := h.exchanger.Exchange(r.Context(), code, redirectURI)
+	code, err := h.broker.UnsealCode(sealedCode)
+	if err != nil || !constantTimeEqual(code.ClientID, h.config.AdapterClientID) || !h.config.AllowsRedirectURI(code.RedirectURI) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or expired")
+		return
+	}
+	profile, err := h.exchanger.Exchange(r.Context(), code.UpstreamCode, code.RedirectURI)
 	if err != nil {
 		var upstreamErr *yaohuo.UpstreamError
 		if errors.As(err, &upstreamErr) && upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode < 500 && upstreamErr.StatusCode != http.StatusTooManyRequests {

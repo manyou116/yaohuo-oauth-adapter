@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"yaohuo-oauth-adapter/internal/broker"
 	"yaohuo-oauth-adapter/internal/config"
 	"yaohuo-oauth-adapter/internal/server"
 	adaptertoken "yaohuo-oauth-adapter/internal/token"
@@ -43,7 +44,12 @@ func main() {
 		logger.Error("initialize token sealer failed", "error", err)
 		os.Exit(1)
 	}
-	handler, err := server.NewHandler(cfg, exchanger, sealer, logger)
+	brokerSealer, err := broker.NewSealer(cfg.TokenKeys, cfg.ActiveTokenKey, cfg.BrokerStateTTL, cfg.BrokerCodeTTL)
+	if err != nil {
+		logger.Error("initialize OAuth broker sealer failed", "error", err)
+		os.Exit(1)
+	}
+	handler, err := server.NewHandler(cfg, exchanger, sealer, brokerSealer, logger)
 	if err != nil {
 		logger.Error("initialize HTTP handler failed", "error", err)
 		os.Exit(1)

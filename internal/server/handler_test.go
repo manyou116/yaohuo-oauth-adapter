@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"yaohuo-oauth-adapter/internal/broker"
 	"yaohuo-oauth-adapter/internal/config"
 	adaptertoken "yaohuo-oauth-adapter/internal/token"
 	"yaohuo-oauth-adapter/internal/yaohuo"
@@ -37,17 +38,21 @@ func newTestHandler(t *testing.T, exchanger *fakeExchanger) *Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	brokerSealer, err := broker.NewSealer(map[string][]byte{"v1": key}, "v1", 5*time.Minute, 2*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.Config{
 		AdapterClientID:     "adapter-client",
 		AdapterClientSecret: "adapter-secret",
 		YaohuoClientID:      "upstream-client",
 		YaohuoAuthorizeURL:  "https://yaohuo.me/OAuth/Authorize.aspx",
-		AllowedRedirectURIs: map[string]struct{}{"https://example.com/oauth/yaohuo": {}},
+		AllowedRedirectURIs: map[string]struct{}{"https://example.com/oauth/yaohuo": {}, "https://canonical.example.com/oauth/yaohuo": {}},
 		TokenTTL:            5 * time.Minute,
 		ActiveTokenKey:      "v1",
 		TokenKeys:           map[string][]byte{"v1": key},
 	}
-	handler, err := NewHandler(cfg, exchanger, sealer, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler, err := NewHandler(cfg, exchanger, sealer, brokerSealer, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,14 +73,27 @@ func TestOAuthFacadeEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if location.Query().Get("client_id") != "upstream-client" || location.Query().Get("state") != "csrf-state" {
+	if location.Query().Get("client_id") != "upstream-client" || location.Query().Get("redirect_uri") != "https://example.com/oauth/yaohuo" || location.Query().Get("state") == "csrf-state" {
 		t.Fatalf("unexpected upstream authorization URL: %s", location.String())
+	}
+	callbackURL := relayCallbackPath + "?code=" + url.QueryEscape("upstream-code") + "&state=" + url.QueryEscape(location.Query().Get("state"))
+	callbackResponse := httptest.NewRecorder()
+	handler.ServeHTTP(callbackResponse, httptest.NewRequest(http.MethodGet, callbackURL, nil))
+	if callbackResponse.Code != http.StatusFound {
+		t.Fatalf("callback status = %d, body=%s", callbackResponse.Code, callbackResponse.Body.String())
+	}
+	callbackLocation, err := url.Parse(callbackResponse.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if callbackLocation.Scheme+"://"+callbackLocation.Host+callbackLocation.Path != "https://example.com/oauth/yaohuo" || callbackLocation.Query().Get("state") != "csrf-state" || callbackLocation.Query().Get("code") == "" || callbackLocation.Query().Get("adapter_relay") != "1" {
+		t.Fatalf("unexpected client callback URL: %s", callbackLocation.String())
 	}
 
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
-		"code":          {"auth-code"},
-		"redirect_uri":  {"https://example.com/oauth/yaohuo"},
+		"code":          {callbackLocation.Query().Get("code")},
+		"redirect_uri":  {"https://canonical.example.com/oauth/yaohuo"},
 		"client_id":     {"adapter-client"},
 		"client_secret": {"adapter-secret"},
 	}
@@ -92,7 +110,7 @@ func TestOAuthFacadeEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(tokenResponse.Body.Bytes(), &tokenBody); err != nil {
 		t.Fatal(err)
 	}
-	if tokenBody.AccessToken == "" || exchanger.code != "auth-code" || exchanger.redirect != "https://example.com/oauth/yaohuo" {
+	if tokenBody.AccessToken == "" || exchanger.code != "upstream-code" || exchanger.redirect != "https://example.com/oauth/yaohuo" {
 		t.Fatalf("token exchange was not forwarded correctly: %+v", tokenBody)
 	}
 
